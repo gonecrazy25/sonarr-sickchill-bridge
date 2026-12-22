@@ -57,8 +57,18 @@ jobs:
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          registry_login() {
+            echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          }
+          retry() {
+            for delay in 0 10 20; do
+              sleep "$delay"
+              if "$@"; then return 0; fi
+            done
+            return 1
+          }
+          retry registry_login
           for tag in "sha-$GITHUB_SHA" "v$VERSION" latest; do
             docker tag bridge:test "$IMAGE:$tag"
-            docker push "$IMAGE:$tag"
+            retry docker push "$IMAGE:$tag"
           done
