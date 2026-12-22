@@ -87,7 +87,9 @@ Off by default. This worker runs at startup and on a timer independently of Seer
 | DOWNLOAD_RECOVERY_INTERVAL_MINUTES | 15 | Wait between scans. |
 | STALE_DOWNLOAD_AGE_HOURS | 24 | Minimum age since the snatch for missing releases. Independent of queue display grace. |
 | FAILED_DOWNLOAD_RETRY_DELAY_MINUTES | 30 | Minimum wait after a failure and between notifications per episode. |
-| DOWNLOAD_RECOVERY_MAX_RETRIES | 3 | Lifetime limit of distinct release notifications per episode in this store. |
+| DOWNLOAD_RECOVERY_MAX_RETRIES | 25 | Maximum distinct release notifications per episode in the rolling window. |
+| DOWNLOAD_RECOVERY_RETRY_WINDOW_DAYS | 7 | Rolling whole days of 24 hours each. Values below 1 pause recovery. |
+| DOWNLOAD_RECOVERY_RESET_ON_SUCCESS | true | Start a fresh per-episode budget when SickChill history shows a later Downloaded event. |
 | DOWNLOAD_RECOVERY_MAX_PER_CYCLE | 5 | Limit per scan, including preview. |
 | DOWNLOAD_RECOVERY_STORE | /config/download_recovery.json | Persistent notification reservations. Keep separate from JOB_STORE. |
 
@@ -98,3 +100,9 @@ Recovery requires all enabled downloaders and SAB history to respond. It skips p
 Live recovery submits SickChill postprocess with failed=1, the release name and a unique nonexistent directory. No real download directory is passed. SickChill 2026.12.12 parses the release, uses its own snatch database for failure tracking and queues the replacement search. An accepted request does not guarantee the parser found the right release, that the failure was recorded or that a replacement exists. Verify SickChill logs. No direct Wanted changes, global searches or downloader writes are performed. All clients must be healthy and the search is controlled by SickChill, so there are no switches to bypass these checks or force a second search.
 
 The worker reserves an episode and normalized release hash before sending. Timeouts and failed calls retain the reservation because the request might already have been accepted. Inspect SickChill before manually retrying. Keep the persistent volume through upgrades.
+
+### Retry limits in v0.7.3
+
+The existing store is read directly. Each notification stops counting exactly after the configured number of days. Success resets are based on SickChill Downloaded events seen within DOWNLOAD_HISTORY_LIMIT, including when a newer upgrade is already Snatched. Live scans persist the reset timestamp. Dry runs only simulate it. The same release stays blocked across window changes and successful imports. The cooldown still applies. Existing explicit limits in Portainer take precedence over defaults.
+
+The queue hides missing downloads after SNATCHED_GRACE_PERIOD_MINUTES (15 minutes by default). Recovery uses STALE_DOWNLOAD_AGE_HOURS (24 hours) and FAILED_DOWNLOAD_RETRY_DELAY_MINUTES (30 minutes). Scan logs count skip reasons among latest Snatched history events. For example, stale_age means a missing entry is too recent for recovery, failure_delay means the failure is too recent and release_mismatch means the single-episode name check failed. These counts can differ from the live queue, which verifies current status before display.

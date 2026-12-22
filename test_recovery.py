@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import httpx
 from downloads import Downloader
-from recovery import Recovery, single_release
+from recovery import Recovery, single_release, retry_block, record_successes
 
 
 async def test(path):
@@ -21,6 +21,24 @@ async def test(path):
     for raw in ('Example Show Season 2','Example.Show.S02E03E04','Example.Show.S02E03-04',
                 'Example.Show.S02E04','Wrong.S02E03','Example.Show.S02E03.E04'):
         assert not single_release((123,2,3),dict(event(3),resource=raw))
+    ident = '123:S02E03'
+    state = {ident: {str(i):now-7200 for i in range(25)}}
+    def block():
+        return retry_block(state, ident, 'new', now, 7, 25, 1800)
+    assert block()=='retry_limit'
+    state[ident]['0']=now-7*86400+1
+    assert block()=='retry_limit'
+    state[ident]['0']-=1
+    assert block() is None
+    assert retry_block(state,ident,'0',now,7,25,1800)=='already_reported'
+    state[ident]['0']=now-7200
+    assert not record_successes(state,[dict(event(4),status='Downloaded')],now)
+    assert record_successes(state,[dict(event(3,3600),status='Downloaded'),event(3,60)],now)
+    assert block() is None
+    with patch.dict(os.environ,DOWNLOAD_RECOVERY_RESET_ON_SUCCESS='false'):
+        assert block()=='retry_limit'
+    state[ident]['another']=now-60
+    assert block()=='cooldown'
     events = [event(i) for i in range(3,25)]
     writes, slots, history = [], [], []
     info = {'status':'Snatched'}
@@ -62,6 +80,9 @@ async def test(path):
             assert not writes and not path.exists()
             await r.close()
     r=worker()
+    with patch.dict(os.environ, DOWNLOAD_RECOVERY_RETRY_WINDOW_DAYS='0'):
+        await r.scan()
+        assert not writes
     await r.scan()
     assert writes==[e['resource'] for e in events[:5]]
     await r.close()
@@ -99,6 +120,8 @@ async def test(path):
     history[0]['completed']=now-60
     await r.scan()
     assert not writes
+    assert r.classify((123,2,3), events[0], now)=='failure_delay'
+    assert r.classify((123,2,4), event(4,4000), now)=='stale_age'
     history[0]['completed']=now-3000
     timeout=True
     await r.scan()

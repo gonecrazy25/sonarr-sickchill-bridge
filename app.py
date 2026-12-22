@@ -18,7 +18,7 @@ log = logging.getLogger('sonarr-sickchill-bridge')
 from downloads import Queue, reason
 downloads = Queue()
 from recovery import Recovery
-BRIDGE_VERSION = '0.7.2'
+BRIDGE_VERSION = '0.7.3'
 app = FastAPI(title='Sonarr-SickChill Bridge', version=BRIDGE_VERSION, docs_url=None, redoc_url=None)
 SC_URL = os.getenv('SICKCHILL_URL', 'http://sickchill:8081').rstrip('/')
 SC_KEY = os.getenv('SICKCHILL_API_KEY', '')

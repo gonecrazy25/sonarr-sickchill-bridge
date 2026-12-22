@@ -1,5 +1,6 @@
 """Opt-in SickChill failed-release notifications. Never write to downloaders."""
 import asyncio
+from collections import Counter
 import hashlib
 import json
 import logging
@@ -16,10 +17,49 @@ log = logging.getLogger('sonarr-sickchill-bridge')
 TOKEN = re.compile(r'\bs(\d{1,4})e(\d{1,3})\b', re.I)
 
 
+def episode_key(row):
+    return int(row.get('tvdbid') or row['indexerid']), int(row['season']), int(row['episode'])
+
+
+def identity(key):
+    return f'{key[0]}:S{key[1]:02}E{key[2]:02}'
+
+
+def record_successes(state, rows, now):
+    """Keep the latest observed download per tracked episode across history rotation."""
+    changed = False
+    for row in rows:
+        if row['status'].casefold() != 'downloaded':
+            continue
+        ident = identity(episode_key(row))
+        if not state.get(ident):
+            continue
+        stamp = snatch_time(row['date'])
+        if stamp and stamp <= now and stamp > state.get('_success', {}).get(ident, 0):
+            state.setdefault('_success', {})[ident] = stamp
+            changed = True
+    return changed
+
+
+def retry_block(state, ident, token, now, days, maximum, delay):
+    attempts = state.get(ident, {})
+    # Keep duplicate protection even when the budget replenishes.
+    if token in attempts:
+        return 'already_reported'
+    cutoff = now - days * 86400
+    if enabled('DOWNLOAD_RECOVERY_RESET_ON_SUCCESS', 'true'):
+        cutoff = max(cutoff, state.get('_success', {}).get(ident, 0))
+    if sum(t > cutoff for t in attempts.values()) >= maximum:
+        return 'retry_limit'
+    if now - max(attempts.values(), default=0) < delay:
+        return 'cooldown'
+    return None
+
+
 def latest_events(rows):
     latest = {}
     for row in rows:
-        key = (int(row.get('tvdbid') or row['indexerid']), int(row['season']), int(row['episode']))
+        key = episode_key(row)
         previous = latest.get(key)
         if previous is None or row['date'] > previous['date']:
             latest[key] = row
@@ -107,7 +147,7 @@ class Recovery:
         os.replace(f.name, self.path)
 
     async def history(self):
-        return latest_events(await self.sc('history', limit=int(os.getenv('DOWNLOAD_HISTORY_LIMIT','250'))))
+        return await self.sc('history', limit=int(os.getenv('DOWNLOAD_HISTORY_LIMIT','250')))
 
     async def refresh(self):
         for client in self.clients:
@@ -118,24 +158,24 @@ class Recovery:
     def classify(self, key, row, now):
         stamp = snatch_time(row['date'])
         if stamp is None or stamp > now:
-            return None
+            return 'invalid_time'
         name = normalize(row['resource'])
         show = normalize(row['show_name'])
         failure = 0
         for c in self.clients:
             if any(n == name or related(n, key, show) for n in c.protected):
-                return None
+                return 'client_present'
             if any(t >= stamp and (n == name or related(n, key, show)) for n,t in c.completed.items()):
-                return None
+                return 'completed'
             failure = max(failure, c.failed.get(name, 0))
         delay = max(0, int(os.getenv('FAILED_DOWNLOAD_RETRY_DELAY_MINUTES','30'))) * 60
         if failure >= stamp:
             if self.confirmed and now - failure >= delay:
                 return 'failed'
-            return None
+            return 'failure_disabled' if not self.confirmed else 'failure_delay'
         if self.stale and now - stamp >= max(delay, int(os.getenv('STALE_DOWNLOAD_AGE_HOURS','24'))*3600):
             return 'stale'
-        return None
+        return 'stale_disabled' if not self.stale else 'stale_age'
 
     async def scan(self):
         if not enabled('CHECK_FAILED_DOWNLOADS', 'true'):
@@ -148,38 +188,56 @@ class Recovery:
         if not isinstance(state, dict):
             raise ValueError('Invalid recovery store')
         cap = max(0, int(os.getenv('DOWNLOAD_RECOVERY_MAX_PER_CYCLE','5')))
-        maximum = max(0, int(os.getenv('DOWNLOAD_RECOVERY_MAX_RETRIES','3')))
+        maximum = max(0, int(os.getenv('DOWNLOAD_RECOVERY_MAX_RETRIES','25')))
+        days = int(os.getenv('DOWNLOAD_RECOVERY_RETRY_WINDOW_DAYS', '7'))
+        if days < 1:
+            log.warning('Recovery paused. DOWNLOAD_RECOVERY_RETRY_WINDOW_DAYS must be positive')
+            return
         delay = max(0, int(os.getenv('FAILED_DOWNLOAD_RETRY_DELAY_MINUTES','30'))) * 60
-        events = await self.history()
+        history = await self.history()
+        events = latest_events(history)
+        if enabled('DOWNLOAD_RECOVERY_RESET_ON_SUCCESS', 'true'):
+            if record_successes(state, history, time.time()) and not self.preview:
+                self.save(state)
+        skipped = Counter()
         shows = await self.sc('shows')
         sent = 0
         for key, row in sorted(events.items()):
+            if not row['status'].casefold().startswith('snatched'):
+                continue
             if sent >= cap:
-                break
+                skipped['cycle_limit'] += 1
+                continue
             tvdb, season, ep = key
             show = shows.get(str(tvdb))
-            if not show or int(show.get('paused', 0)) or not single_release(key, row):
+            if not show or int(show.get('paused', 0)):
+                skipped['paused_or_missing'] += 1
                 continue
-            if normalize(show['show_name']) != normalize(row['show_name']):
+            if not single_release(key, row) or normalize(show['show_name']) != normalize(row['show_name']):
+                skipped['release_mismatch'] += 1
                 continue
-            ident = f'{tvdb}:S{season:02}E{ep:02}'
+            ident = identity(key)
             token = hashlib.sha256(normalize(row['resource']).encode()).hexdigest()
-            attempts = state.get(ident, {})
-            if token in attempts or len(attempts) >= maximum or time.time()-max(attempts.values(), default=0) < delay:
+            block = retry_block(state, ident, token, time.time(), days, maximum, delay)
+            if block:
+                skipped[block] += 1
                 continue
             kind = self.classify(key, row, time.time())
-            if not kind:
+            if kind not in ('failed', 'stale'):
+                skipped[kind] += 1
                 continue
             if not self.preview:
                 if not await self.refresh():
                     break
-                if self.classify(key, row, time.time()) != kind or (await self.history()).get(key) != row:
+                if self.classify(key, row, time.time()) != kind or latest_events(await self.history()).get(key) != row:
+                    skipped['changed'] += 1
                     continue
             data = await self.sc('show.seasons', tvdbid=tvdb)
             info = data.get(str(season), {}).get(str(ep), {})
             if (str(info.get('status')).lower() != 'snatched' or info.get('location')
                     or int(info.get('file_size') or 0) or
                     (info.get('release_name') and normalize(info['release_name']) != normalize(row['resource']))):
+                skipped['episode_changed_or_file'] += 1
                 continue
             sent += 1
             if self.preview:
@@ -196,4 +254,6 @@ class Recovery:
             except Exception as exc:
                 log.warning('Unconfirmed notification %s (%s), reserved to avoid duplicates', ident, reason(exc))
                 break
-        log.info('Recovery scan finished dryRun=%s selected=%d', self.preview, sent)
+        log.info('Recovery scan finished dryRun=%s selected=%d maxRetries=%d windowDays=%d skipped=%s',
+                 self.preview, sent, maximum, days,
+                 ' '.join(f'{k}={v}' for k, v in sorted(skipped.items())) or 'none')
