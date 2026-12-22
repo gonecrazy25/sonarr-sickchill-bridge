@@ -27,6 +27,8 @@ async def sc(cmd,**kwargs):
 def handler(req):
     calls.append(req.url.host)
     if req.url.host=='sab':
+        if req.url.params['mode']=='history':
+            return httpx.Response(200,json={'history':{'slots':[]}})
         assert req.url.params['apikey']=='mockSAB'
         return httpx.Response(200,json={'queue':{'slots':[
             dict(filename=rows[0]['resource']+'.nzb',mb='100',mbleft='25',cat=c,
@@ -69,7 +71,7 @@ async def run():
             assert (await api.get('/api/v3/queue/status')).json()['count']==2
             assert len((await api.get('/api/v3/queue/details?seriesId=100001')).json())==1
             assert len((await api.get('/api/v3/queue?pageSize=1')).json()['records'])==1
-            assert calls.count('qb')==2*qb and calls.count('sab')==sab
+            assert calls.count('qb')==2*qb and calls.count('sab')==2*sab
         if sab and qb:
             queue.clients[0].items+=queue.clients[1].items
             assert all('progress' not in r for r in await app.sonarr_queue_details(seriesId=100002))

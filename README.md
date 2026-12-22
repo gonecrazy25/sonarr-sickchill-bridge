@@ -27,7 +27,7 @@ Check /health for the running version. The image runs as UID/GID 10001 and needs
 
 GitHub Actions builds a Linux amd64 image and runs mock tests and a startup check. Pull requests only test. Successful pushes to main and manual runs on main publish latest, vVERSION and sha-FULLCOMMIT to GHCR. Bump BRIDGE_VERSION in app.py for releases. Rebuilding a version can move its tag. Use the published digest for an exact rollback. After the first publication the package owner should make the package public for anonymous pulls. Deployment remains manual.
 
-Build locally with docker build -t bridge:local . and run the three test scripts individually in an isolated Python environment with requirements.txt installed. They use mock APIs.
+Build locally with docker build -t bridge:local . and run the four test scripts individually in an isolated Python environment with requirements.txt installed. They use mock APIs.
 
 ## Verify a download
 
@@ -51,7 +51,26 @@ Repeat after 15 seconds to compare byte counts, then after a SickChill refresh o
 
 ## Limits and controls
 
-- ENABLE_DOWNLOAD_SYNC defaults to true. False returns the old empty queue and skips all history and downloader checks. SABNZBD_ENABLED and QBITTORRENT_ENABLED each default to false. Disabled clients make no calls. Only login and queue reads are performed on download clients.
+- ENABLE_DOWNLOAD_SYNC defaults to true. False returns the old empty queue and skips all history and downloader checks. SABNZBD_ENABLED and QBITTORRENT_ENABLED each default to false. Disabled clients make no calls. Only login, queue and history reads are performed on download clients.
 - Every 60 seconds on demand the bridge checks up to 250 combined history events, keeps the newest event per episode and verifies remaining Snatched candidates with show.seasons. Adjust DOWNLOAD_HISTORY_LIMIT or DOWNLOAD_SYNC_CACHE_SECONDS as needed. Older entries outside the window can be missed. Slow refreshes continue in the background after two seconds. Retry on the next poll. Confirmed imports can remain visible until refresh.
-- Progress is cached for DOWNLOAD_CLIENT_CACHE_SECONDS (15). DOWNLOAD_CLIENT_TIMEOUT (5 seconds) applies per client in parallel. Keep this below Seerr's timeout with room for the two-second history wait. SABnzbd reads up to 1000 slots. qBittorrent excludes uploading and completed items. Unavailable clients, ambiguous releases or renamed files leave the SickChill queued entry with unknown progress. Category restrictions apply to progress only.
+- Progress is cached for DOWNLOAD_CLIENT_CACHE_SECONDS (15). DOWNLOAD_CLIENT_TIMEOUT (5 seconds) applies per client in parallel. Keep this below Seerr's timeout with room for the two-second history wait. SABnzbd reads up to 1000 slots. qBittorrent excludes uploading and completed items. Ambiguous matches have unknown progress. See the failure and stale queue settings below. Category restrictions apply to queue and history matching.
 - Release matching ignores punctuation, case and common extensions. If several current Snatched episodes share a pack resource, each shows the same whole-pack progress. The bridge never invents episode coverage. No download percentage is inferred from history alone.
+
+## Failed downloads and startup checks (v0.7.1)
+
+These settings affect display in Seerr only. The bridge never retries failed downloads during sync or edits SickChill or downloader records. SickChill can run a replacement search when its own failed download handling is enabled and it processes a failure. A failed entry in SABnzbd history alone does not initiate that search.
+
+| Variable | Default | Behavior |
+|---|---|---|
+| CHECK_DOWNLOADERS_ON_STARTUP | true | Check enabled clients in parallel when download sync is on. A failed check logs a warning and the bridge stays up. |
+| CHECK_FAILED_DOWNLOADS | true | Check SABnzbd history and qBittorrent error and missingFiles states. |
+| DOWNLOAD_HISTORY_CHECK_LIMIT | 250 | Recent SABnzbd history records to examine, separate from SickChill DOWNLOAD_HISTORY_LIMIT. |
+| HIDE_FAILED_DOWNLOADS | true | Exclude confirmed failed release matches from the queue. |
+| HIDE_STALE_SNATCHED | true | Exclude unmatched snatches after the grace period when all enabled queues are reachable. |
+| SNATCHED_GRACE_PERIOD_MINUTES | 15 | Minutes before an unmatched snatch becomes stale. Zero hides it immediately. |
+| SICKCHILL_TIMEZONE | empty | Set to the IANA zone used for SickChill history, e.g. UTC or America/Denver. Without a known zone, naive dates use the first bridge observation for grace and failed releases match by name only. Restarting resets first observation. |
+| DOWNLOAD_SYNC_LOG_CHANGES | true | Log summary counts when they change. |
+| REQUEST_TIMEOUT | 30 | SickChill HTTP timeout in seconds. |
+| JOB_STORE | /config/pending_jobs.json | Persistent season jobs file. |
+
+An active queue match takes priority over a previous failure. A new release name is independent of an old failure. Configure the time zone to distinguish retries of the same name. When no clients are enabled or any client queue is unavailable, keep unmatched SickChill entries. History errors alone do not disable live progress. Stale is an inference, not proof of failure. Enable all relevant downloaders and check category filters. Disable HIDE_STALE_SNATCHED if another client handles some downloads. Disable both HIDE settings to retain the earlier queue behavior.

@@ -7,6 +7,9 @@ import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
+from zoneinfo import ZoneInfo
+from http import HTTPStatus
+
 import httpx
 
 log = logging.getLogger('sonarr-sickchill-bridge')
@@ -19,6 +22,39 @@ def enabled(key, default='false'):
 def normalize(name):
     name = re.sub(r'\.(nzb|torrent|mkv|mp4|avi)$', '', name.casefold())
     return re.sub(r'[\W_]+', ' ', name).strip()
+
+
+def reason(exc):
+    # Never log downloader response bodies, request URLs, cookies or credentials.
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        hint = {401: 'check credentials', 403: 'check credentials and access restrictions',
+                404: 'check the base URL and port'}.get(code, '')
+        if code == 403 and 'api key incorrect' in exc.response.text.lower():
+            hint = 'incorrect API key'
+        phrase = HTTPStatus(code).phrase if code in HTTPStatus._value2member_map_ else ''
+        return f'HTTP {code} {phrase} {hint}'.strip()
+    if isinstance(exc, PermissionError):
+        return 'authentication rejected or credentials missing'
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return 'connection timed out'
+    if isinstance(exc, httpx.ConnectError):
+        return 'connection failed (check DNS, port and TLS)'
+    return type(exc).__name__
+
+
+def snatch_time(value):
+    # SickChill history has no UTC offset. Avoid guessing the server time zone.
+    zone = os.getenv('SICKCHILL_TIMEZONE', '')
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            if not zone:
+                return None
+            dt = dt.replace(tzinfo=ZoneInfo(zone), fold=1)
+        return dt.timestamp()
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
 
 
 def progress(client, total, left, paused, queued, eta):
@@ -67,6 +103,25 @@ class Downloader:
         self.http = None
         self.until = 0
         self.items = []
+        self.online = False
+        self.failed = {}
+        self.present = set()
+
+    async def history(self):
+        limit = max(1, int(os.getenv('DOWNLOAD_HISTORY_CHECK_LIMIT', '250')))
+        response = await self.http.get(self.url+'/api', params=dict(
+            mode='history', output='json', apikey=os.environ['SABNZBD_API_KEY'], limit=limit))
+        rows = response.raise_for_status().json()['history']['slots']
+        latest = {}
+        for row in rows:
+            if self.category and row.get('category', row.get('cat')) != self.category:
+                continue
+            stamp = int(row.get('completed') or 0)
+            for field in ('name', 'nzb_name'):
+                name = normalize(row.get(field) or '')
+                if name and stamp and (name not in latest or stamp > latest[name][0]):
+                    latest[name] = stamp, row.get('status') == 'Failed'
+        return {name: stamp for name, (stamp, failed) in latest.items() if failed}
 
     async def fetch(self):
         if not self.url or httpx.URL(self.url).userinfo:
@@ -75,12 +130,15 @@ class Downloader:
             self.http = httpx.AsyncClient(verify=self.verify, timeout=5, trust_env=False)
         sab = self.prefix == 'SABNZBD'
         if sab:
-            key = os.environ['SABNZBD_API_KEY']
+            key = os.getenv('SABNZBD_API_KEY')
             if not key:
-                raise ValueError('Missing API key')
+                raise PermissionError()
             response = await self.http.get(self.url+'/api', params=dict(
                 mode='queue', output='json', apikey=key, limit=1000))
-            queue = response.raise_for_status().json()['queue']
+            payload = response.raise_for_status().json()
+            if 'queue' not in payload and 'api key' in str(payload.get('error')).lower():
+                raise PermissionError()
+            queue = payload['queue']
             rows = queue['slots']
         else:
             base = self.url+'/api/v2/'
@@ -91,7 +149,7 @@ class Downloader:
                 login = await self.http.post(base+'auth/login', headers=headers,
                                              data=dict(username=user, password=password))
                 if login.raise_for_status().text.strip() != 'Ok.':
-                    raise ValueError('Login failed')
+                    raise PermissionError()
             response = await self.http.get(base+'torrents/info', headers=headers,
                                            params={})
             if response.status_code in (401, 403):
@@ -104,8 +162,16 @@ class Downloader:
             try:
                 if self.category and row.get('cat' if sab else 'category') != self.category:
                     continue
-                data = sab_slot(row, queue.get('paused') is True) if sab else torrent(row)
                 name = normalize(row['filename' if sab else 'name'])
+                if not name:
+                    continue
+                if not sab and row.get('state') in ('error', 'missingFiles'):
+                    if enabled('CHECK_FAILED_DOWNLOADS', 'true'):
+                        self.failed[name] = time.time()
+                    continue
+                if sab or row.get('amount_left', 0):
+                    self.present.add(name)
+                data = sab_slot(row, queue.get('paused') is True) if sab else torrent(row)
                 if data and name:
                     items.append((name, data))
             except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
@@ -114,11 +180,22 @@ class Downloader:
 
     async def read(self):
         if time.monotonic() >= self.until:
+            self.failed = {}
+            self.present = set()
+            timeout = float(os.getenv('DOWNLOAD_CLIENT_TIMEOUT', '5'))
+            deadline = time.monotonic() + timeout
             try:
-                self.items = await asyncio.wait_for(self.fetch(), float(os.getenv('DOWNLOAD_CLIENT_TIMEOUT', '5')))
+                self.items = await asyncio.wait_for(self.fetch(), timeout)
+                self.online = True
             except Exception as exc:
-                log.warning('%s unavailable (%s), using SickChill status', self.prefix, type(exc).__name__)
+                log.warning('%s unavailable (%s), using SickChill status', self.prefix, reason(exc))
                 self.items = []
+                self.online = False
+            if self.online and self.prefix == 'SABNZBD' and enabled('CHECK_FAILED_DOWNLOADS', 'true'):
+                try:
+                    self.failed = await asyncio.wait_for(self.history(), deadline - time.monotonic())
+                except Exception as exc:
+                    log.warning('SABnzbd history unavailable (%s), keeping live queue', reason(exc))
             self.until = time.monotonic() + int(os.getenv('DOWNLOAD_CLIENT_CACHE_SECONDS', '15'))
         return self.items
 
@@ -132,6 +209,15 @@ class Queue:
         self.entries = []
         self.lock = asyncio.Lock()
         self.task = None
+        self.summary = None
+        self.first_seen = {}
+
+    async def startup(self):
+        if enabled('CHECK_DOWNLOADERS_ON_STARTUP', 'true'):
+            await asyncio.gather(*(client.read() for client in self.clients))
+            for client in self.clients:
+                if client.online:
+                    log.info('%s connected', client.prefix)
 
     async def close(self):
         if self.task and not self.task.done():
@@ -169,7 +255,7 @@ class Queue:
                             continue
                         episode = flatten(show, {str(s): {str(e): info}})[0]
                         eid = episode['id']
-                        result.append(dict(id=eid, episodeId=eid, seriesId=show, episode=episode,
+                        result.append(dict(_date=row.get('date'), id=eid, episodeId=eid, seriesId=show, episode=episode,
                                            series=convert(show, row), seasonNumber=s,
                                            title=row.get('resource') or '', downloadId=f'SC-{eid}',
                                            status='queued', trackedDownloadStatus='ok',
@@ -205,8 +291,41 @@ class Queue:
                 for group in await asyncio.gather(*(c.read() for c in self.clients)):
                     for name, item in group:
                         matches[name].append(item)
-            rows = []
-            for entry in self.entries:
-                found = matches[normalize(entry['title'])]
-                rows.append({**entry, **found[0]} if len(found) == 1 else entry.copy())
-            return rows
+            return self.filter_records(matches)
+
+    def filter_records(self, matches):
+        rows, seen = [], {}
+        now = time.time()
+        grace = max(0, float(os.getenv('SNATCHED_GRACE_PERIOD_MINUTES', '15'))) * 60
+        healthy = bool(self.clients) and all(c.online for c in self.clients)
+        active = failed = stale = 0
+        for entry in self.entries:
+            row = entry.copy()
+            stamp = row.pop('_date')
+            name = normalize(row['title'])
+            key = (row['episodeId'], name, stamp)
+            seen[key] = self.first_seen.get(key, now)
+            when = snatch_time(stamp)
+            found = matches[name]
+            if found or any(name in client.present for client in self.clients):
+                active += 1
+                if len(found) == 1:
+                    row.update(found[0])
+            elif healthy:
+                # A later retry under the same name supersedes an older failure.
+                failure = max((c.failed.get(name, 0) for c in self.clients), default=0)
+                if failure and (when is None or failure >= when):
+                    failed += 1
+                    if enabled('HIDE_FAILED_DOWNLOADS', 'true'):
+                        continue
+                elif now - (when if when is not None else seen[key]) >= grace:
+                    stale += 1
+                    if enabled('HIDE_STALE_SNATCHED', 'true'):
+                        continue
+            rows.append(row)
+        self.first_seen = seen
+        summary = (len(self.entries), active, failed, stale, len(rows))
+        if summary != self.summary and enabled('DOWNLOAD_SYNC_LOG_CHANGES', 'true'):
+            log.info('Download sync: %d snatched, %d active, %d failed, %d stale, %d returned', *summary)
+        self.summary = summary
+        return rows

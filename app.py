@@ -15,9 +15,9 @@ logging.basicConfig(level=os.getenv('LOG_LEVEL', 'INFO'))
 # Do not expose SickChill API credentials embedded in request URLs.
 logging.getLogger('httpx').setLevel(logging.WARNING)
 log = logging.getLogger('sonarr-sickchill-bridge')
-from downloads import Queue
+from downloads import Queue, reason
 downloads = Queue()
-BRIDGE_VERSION = '0.7.0'
+BRIDGE_VERSION = '0.7.1'
 app = FastAPI(title='Sonarr-SickChill Bridge', version=BRIDGE_VERSION, docs_url=None, redoc_url=None)
 SC_URL = os.getenv('SICKCHILL_URL', 'http://sickchill:8081').rstrip('/')
 SC_KEY = os.getenv('SICKCHILL_API_KEY', '')
@@ -87,6 +87,7 @@ async def log_startup_version():
                 log.warning('Check SickChill compatibility. Missing commands %s', sorted(missing))
         except Exception as exc:
             log.warning('SickChill startup check unavailable (%s)', type(exc).__name__)
+    await downloads.startup()
 
 
 @app.on_event('shutdown')
@@ -225,7 +226,7 @@ async def sc(cmd: str, **params):
             result.raise_for_status()
             payload = result.json()
         except (httpx.HTTPError, ValueError) as exc:
-            log.error('SickChill request failed for command %s: %s', cmd, type(exc).__name__)
+            log.error('SickChill request failed for command %s: %s', cmd, reason(exc))
             raise HTTPException(502, f'SickChill API request failed ({cmd})') from exc
     if payload.get('result') != 'success':
         raise HTTPException(502, f'SickChill {cmd}: {payload.get("message", "failed")}')
