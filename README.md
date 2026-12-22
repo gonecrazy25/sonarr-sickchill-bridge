@@ -27,7 +27,7 @@ Check /health for the running version. The image runs as UID/GID 10001 and needs
 
 GitHub Actions builds a Linux amd64 image and runs mock tests and a startup check. Pull requests only test. Successful pushes to main and manual runs on main publish latest, vVERSION and sha-FULLCOMMIT to GHCR. Bump BRIDGE_VERSION in app.py for releases. Rebuilding a version can move its tag. Use the published digest for an exact rollback. After the first publication the package owner should make the package public for anonymous pulls. Deployment remains manual.
 
-Build locally with docker build -t bridge:local . and run the four test scripts individually in an isolated Python environment with requirements.txt installed. They use mock APIs.
+Build locally with docker build -t bridge:local . and run the five test scripts individually in an isolated Python environment with requirements.txt installed. They use mock APIs.
 
 ## Verify a download
 
@@ -74,3 +74,27 @@ These settings affect display in Seerr only. The bridge never retries failed dow
 | JOB_STORE | /config/pending_jobs.json | Persistent season jobs file. |
 
 An active queue match takes priority over a previous failure. A new release name is independent of an old failure. Configure the time zone to distinguish retries of the same name. When no clients are enabled or any client queue is unavailable, keep unmatched SickChill entries. History errors alone do not disable live progress. Stale is an inference, not proof of failure. Enable all relevant downloaders and check category filters. Disable HIDE_STALE_SNATCHED if another client handles some downloads. Disable both HIDE settings to retain the earlier queue behavior.
+
+## Optional failed-release recovery (v0.7.2)
+
+Off by default. This worker runs at startup and on a timer independently of Seerr and queue filtering. It examines all shows in the configured SickChill history window (DOWNLOAD_HISTORY_LIMIT, default 250 combined events). It cannot recover snatches outside that window. Use one bridge instance per store. Enable Use Failed Downloads in SickChill before snatching releases. Configure the actual SickChill history time zone in SICKCHILL_TIMEZONE and enable every downloader used for these shows. CHECK_FAILED_DOWNLOADS must be true.
+
+| Setting | Default | Behavior |
+|---|---|---|
+| ENABLE_FAILED_DOWNLOAD_NOTIFY | false | Report matching failed SABnzbd releases after the delay. |
+| ENABLE_STALE_DOWNLOAD_RECOVERY | false | Also treat missing, old Snatched releases as failed. This is an inference. |
+| DOWNLOAD_RECOVERY_DRY_RUN | true | Preview only. Also enforced by DRY_RUN=true or ALLOW_EPISODE_CHANGES=false. |
+| DOWNLOAD_RECOVERY_INTERVAL_MINUTES | 15 | Wait between scans. |
+| STALE_DOWNLOAD_AGE_HOURS | 24 | Minimum age since the snatch for missing releases. Independent of queue display grace. |
+| FAILED_DOWNLOAD_RETRY_DELAY_MINUTES | 30 | Minimum wait after a failure and between notifications per episode. |
+| DOWNLOAD_RECOVERY_MAX_RETRIES | 3 | Lifetime limit of distinct release notifications per episode in this store. |
+| DOWNLOAD_RECOVERY_MAX_PER_CYCLE | 5 | Limit per scan, including preview. |
+| DOWNLOAD_RECOVERY_STORE | /config/download_recovery.json | Persistent notification reservations. Keep separate from JOB_STORE. |
+
+Start with preview enabled. Look for Recovery DRY RUN in the logs and verify TVDB IDs, season and episode numbers. Preview does not consume retries. Only disable preview after reviewing the selections. If an unconfigured downloader, deleted history or a renamed job makes stale detection unreliable, leave stale recovery off.
+
+Recovery requires all enabled downloaders and SAB history to respond. It skips paused shows, specials, packs, nonstandard or ambiguous names, changed releases, episodes with files, active jobs and matching later completions. qBittorrent jobs including errored torrents block recovery while present. Only standard single-episode releases with matching show name and SxxEyy are eligible. Missing downloads cannot be proven failed.
+
+Live recovery submits SickChill postprocess with failed=1, the release name and a unique nonexistent directory. No real download directory is passed. SickChill 2026.12.12 parses the release, uses its own snatch database for failure tracking and queues the replacement search. An accepted request does not guarantee the parser found the right release, that the failure was recorded or that a replacement exists. Verify SickChill logs. No direct Wanted changes, global searches or downloader writes are performed. All clients must be healthy and the search is controlled by SickChill, so there are no switches to bypass these checks or force a second search.
+
+The worker reserves an episode and normalized release hash before sending. Timeouts and failed calls retain the reservation because the request might already have been accepted. Inspect SickChill before manually retrying. Keep the persistent volume through upgrades.

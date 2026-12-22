@@ -106,6 +106,9 @@ class Downloader:
         self.online = False
         self.failed = {}
         self.present = set()
+        self.protected = set()
+        self.completed = {}
+        self.recovery_ready = False
 
     async def history(self):
         limit = max(1, int(os.getenv('DOWNLOAD_HISTORY_CHECK_LIMIT', '250')))
@@ -114,6 +117,11 @@ class Downloader:
         rows = response.raise_for_status().json()['history']['slots']
         latest = {}
         for row in rows:
+            if row.get('status') != 'Failed':
+                for field in ('name', 'nzb_name'):
+                    alias = normalize(row.get(field) or '')
+                    if alias:
+                        self.completed[alias] = max(int(row.get('completed') or 0), self.completed.get(alias, 0))
             if self.category and row.get('category', row.get('cat')) != self.category:
                 continue
             stamp = int(row.get('completed') or 0)
@@ -140,6 +148,8 @@ class Downloader:
                 raise PermissionError()
             queue = payload['queue']
             rows = queue['slots']
+            if len(rows) >= 1000 or int(queue.get('noofslots') or 0) > len(rows):
+                self.recovery_ready = False
         else:
             base = self.url+'/api/v2/'
             headers = {'Referer': self.url+'/'}
@@ -160,6 +170,11 @@ class Downloader:
         items = []
         for row in rows:
             try:
+                # Never recover over a queued, paused, seeding or errored torrent.
+                guard = normalize(row['filename' if sab else 'name'])
+                if not guard:
+                    self.recovery_ready = False
+                self.protected.add(guard)
                 if self.category and row.get('cat' if sab else 'category') != self.category:
                     continue
                 name = normalize(row['filename' if sab else 'name'])
@@ -175,11 +190,15 @@ class Downloader:
                 if data and name:
                     items.append((name, data))
             except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+                self.recovery_ready = False
                 continue
         return items
 
     async def read(self):
         if time.monotonic() >= self.until:
+            self.recovery_ready = True
+            self.completed = {}
+            self.protected = set()
             self.failed = {}
             self.present = set()
             timeout = float(os.getenv('DOWNLOAD_CLIENT_TIMEOUT', '5'))
@@ -195,6 +214,7 @@ class Downloader:
                 try:
                     self.failed = await asyncio.wait_for(self.history(), deadline - time.monotonic())
                 except Exception as exc:
+                    self.recovery_ready = False
                     log.warning('SABnzbd history unavailable (%s), keeping live queue', reason(exc))
             self.until = time.monotonic() + int(os.getenv('DOWNLOAD_CLIENT_CACHE_SECONDS', '15'))
         return self.items

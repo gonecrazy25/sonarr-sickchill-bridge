@@ -8,3 +8,4 @@ __pycache__/
 .venv/
 compose.override.*
 pending_jobs*
+download_recovery.json

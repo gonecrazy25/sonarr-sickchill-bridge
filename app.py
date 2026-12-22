@@ -17,7 +17,8 @@ logging.getLogger('httpx').setLevel(logging.WARNING)
 log = logging.getLogger('sonarr-sickchill-bridge')
 from downloads import Queue, reason
 downloads = Queue()
-BRIDGE_VERSION = '0.7.1'
+from recovery import Recovery
+BRIDGE_VERSION = '0.7.2'
 app = FastAPI(title='Sonarr-SickChill Bridge', version=BRIDGE_VERSION, docs_url=None, redoc_url=None)
 SC_URL = os.getenv('SICKCHILL_URL', 'http://sickchill:8081').rstrip('/')
 SC_KEY = os.getenv('SICKCHILL_API_KEY', '')
@@ -88,10 +89,12 @@ async def log_startup_version():
         except Exception as exc:
             log.warning('SickChill startup check unavailable (%s)', type(exc).__name__)
     await downloads.startup()
+    recovery.start()
 
 
 @app.on_event('shutdown')
 async def close_clients():
+    await recovery.close()
     await downloads.close()
 
 
@@ -231,6 +234,8 @@ async def sc(cmd: str, **params):
     if payload.get('result') != 'success':
         raise HTTPException(502, f'SickChill {cmd}: {payload.get("message", "failed")}')
     return payload.get('data')
+
+recovery = Recovery(sc, DRY_RUN or not ALLOW_EPISODE_CHANGES)
 
 async def roots():
     response = await sc('sb.getrootdirs')
