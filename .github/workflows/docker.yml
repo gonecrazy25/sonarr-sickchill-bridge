@@ -1,0 +1,64 @@
+name: Test and publish Docker image
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bridge-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Validate Compose
+        run: SICKCHILL_API_KEY=test SONARR_API_KEY=demo docker compose config --quiet
+      - name: Build
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          docker build --pull -t bridge:test \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+      - name: Run mock suites in the built image
+        run: |
+          for suite in test_*.py; do
+            docker run --rm --network none -e PYTHONPATH=/app \
+              -v "$PWD/$suite:/tmp/test.py:ro" bridge:test python /tmp/test.py
+          done
+      - name: Check startup and version
+        run: |
+          docker run -d --name smoke --network none -e CHECK_API_COMPATIBILITY=false \
+            -e SICKCHILL_API_KEY=test -e SONARR_API_KEY=demo bridge:test
+          trap 'docker logs smoke; docker rm -f smoke' EXIT
+          for attempt in {1..15}; do
+            if version=$(docker exec smoke python -c 'import httpx; print(httpx.get("http://127.0.0.1:8989/health").raise_for_status().json()["version"])' 2>/dev/null); then
+              [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+              echo "VERSION=$version" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+      - name: Publish to GitHub Container Registry
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in "sha-$GITHUB_SHA" "v$VERSION" latest; do
+            docker tag bridge:test "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done

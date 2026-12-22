@@ -1,2 +1,57 @@
-# sonarr-sickchill-bridge
-Allow Seer to talk to sickchill to add tv shows.
+# Sonarr–SickChill Bridge
+
+A Sonarr-compatible API subset for connecting Seerr to SickChill API v5 with TheTVDB. Supports library scans, season requests, archived episodes, year-numbered seasons and optional download progress.
+
+## Docker and Portainer
+
+Use [compose.yaml](compose.yaml) as a stack template on a private network. Set SICKCHILL_URL to the base URL reachable from the container. Set SICKCHILL_API_KEY and a separate random SONARR_API_KEY using Portainer variables or a local .env file. Keep credentials out of Git. The example hostnames require shared Docker networking. Change DEFAULT_ROOT to a valid SickChill root.
+
+Configure Seerr's Sonarr service with the bridge host, port 8989 and SONARR_API_KEY. Test connectivity and run a scan. DRY_RUN defaults to true. Set it to false and redeploy to allow requests. New shows start with missing episodes skipped, requested seasons become wanted and future episodes default to wanted. Archived episodes count as downloaded by default. Deletions default to disabled.
+
+Enable SABNZBD_ENABLED and QBITTORRENT_ENABLED independently. Set each base URL without an API suffix, plus SABNZBD_API_KEY or QBITTORRENT_USERNAME and QBITTORRENT_PASSWORD. Leave categories blank or supply exact category names.
+
+## Switch an existing local build to published images
+
+Keep the stack name, network, environment and /config volume. Replace the build directive with the following image line.
+
+    image: ghcr.io/gonecrazy25/sonarr-sickchill-bridge:latest
+
+In Portainer, update the stack with image re-pulling enabled. Alternatively run these commands in the Compose directory.
+
+    docker compose pull
+    docker compose up -d
+
+Check /health for the running version. The image runs as UID/GID 10001 and needs write access to /config.
+
+## Publishing
+
+GitHub Actions builds a Linux amd64 image and runs mock tests and a startup check. Pull requests only test. Successful pushes to main and manual runs on main publish latest, vVERSION and sha-FULLCOMMIT to GHCR. Bump BRIDGE_VERSION in app.py for releases. Rebuilding a version can move its tag. Use the published digest for an exact rollback. After the first publication the package owner should make the package public for anonymous pulls. Deployment remains manual.
+
+Build locally with docker build -t bridge:local . and run the three test scripts individually in an isolated Python environment with requirements.txt installed. They use mock APIs.
+
+## Verify a download
+
+Run this on the Docker host during a real episode download. It prints no keys or release names.
+
+```sh
+docker exec -i sonarr-sickchill-bridge python - <<'PY'
+import os, httpx
+r = httpx.get('http://localhost:8989/api/v3/queue', params={'includeEpisode':'true','pageSize':250},
+              headers={'X-Api-Key':os.environ['SONARR_API_KEY']}, timeout=10)
+r.raise_for_status()
+print('Total', r.json()['totalRecords'])
+for item in r.json()['records']:
+    ep = item['episode']
+    print(item['seriesId'], ep['seasonNumber'], ep['episodeNumber'], item['downloadClient'],
+          item['status'], item.get('progress','unknown'), item['size'], item['sizeleft'])
+PY
+```
+
+Repeat after 15 seconds to compare byte counts, then after a SickChill refresh once imported. Seerr controls which fields appear. Unknown sizes are null. The bridge exposes Sonarr size and sizeleft in bytes plus progress from 0 to 100 when available.
+
+## Limits and controls
+
+- ENABLE_DOWNLOAD_SYNC defaults to true. False returns the old empty queue and skips all history and downloader checks. SABNZBD_ENABLED and QBITTORRENT_ENABLED each default to false. Disabled clients make no calls. Only login and queue reads are performed on download clients.
+- Every 60 seconds on demand the bridge checks up to 250 combined history events, keeps the newest event per episode and verifies remaining Snatched candidates with show.seasons. Adjust DOWNLOAD_HISTORY_LIMIT or DOWNLOAD_SYNC_CACHE_SECONDS as needed. Older entries outside the window can be missed. Slow refreshes continue in the background after two seconds. Retry on the next poll. Confirmed imports can remain visible until refresh.
+- Progress is cached for DOWNLOAD_CLIENT_CACHE_SECONDS (15). DOWNLOAD_CLIENT_TIMEOUT (5 seconds) applies per client in parallel. Keep this below Seerr's timeout with room for the two-second history wait. SABnzbd reads up to 1000 slots. qBittorrent excludes uploading and completed items. Unavailable clients, ambiguous releases or renamed files leave the SickChill queued entry with unknown progress. Category restrictions apply to progress only.
+- Release matching ignores punctuation, case and common extensions. If several current Snatched episodes share a pack resource, each shows the same whole-pack progress. The bridge never invents episode coverage. No download percentage is inferred from history alone.

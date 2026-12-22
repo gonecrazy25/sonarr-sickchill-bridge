@@ -1,0 +1,53 @@
+services:
+  sonarr-sickchill-bridge:
+    image: ghcr.io/gonecrazy25/sonarr-sickchill-bridge:latest
+    container_name: sonarr-sickchill-bridge
+    restart: unless-stopped
+    volumes:
+      - bridge_config:/config
+    ports:
+      - "8989:8989"
+    environment:
+      SICKCHILL_URL: "${SICKCHILL_URL:-http://sickchill:8081}"
+      SICKCHILL_API_KEY: "${SICKCHILL_API_KEY:?Set SICKCHILL_API_KEY}"
+      SONARR_API_KEY: "${SONARR_API_KEY:?Set SONARR_API_KEY}"
+      DEFAULT_ROOT: "/media/files"
+      DRY_RUN: "true" # Set false only after Seerr connection test
+      ARCHIVED_AS_DOWNLOADED: "true"
+      PRESERVE_ARCHIVED: "true"
+      PRESERVE_DOWNLOADED: "true"
+      NEW_SHOW_STATUS: "skipped"
+      FUTURE_EPISODE_STATUS: "wanted"
+      ALLOW_ADDITIONS: "true"
+      ALLOW_EPISODE_CHANGES: "true"
+      ALLOW_DELETIONS: "false"
+      ALLOW_FILE_DELETIONS: "false"
+      SEARCH_ON_REQUEST: "false" # Optional; SickChill scheduler is global
+      INCLUDE_SPECIALS: "false"
+      ADD_WAIT_SECONDS: "45"
+      SERIES_SCAN_CONCURRENCY: "6" # Parallel per-show SickChill lookups
+      SERIES_SCAN_STRICT: "false" # Skip broken shows rather than failing the whole library scan
+      LOOKUP_SEASON_MAX: "40" # Virtual selection placeholders; not real season metadata
+      LOOKUP_YEAR_START: "1950"
+      LOOKUP_YEAR_END: "2050"
+      LOG_LEVEL: "INFO"
+      ENABLE_DOWNLOAD_SYNC: "true"
+      CHECK_API_COMPATIBILITY: "true"
+      DOWNLOAD_SYNC_CACHE_SECONDS: "60"
+      DOWNLOAD_HISTORY_LIMIT: "250"
+      DOWNLOAD_CLIENT_TIMEOUT: "5"
+      DOWNLOAD_CLIENT_CACHE_SECONDS: "15"
+      SABNZBD_ENABLED: "false"
+      SABNZBD_URL: "http://sabnzbd:8080"
+      SABNZBD_API_KEY: "${SABNZBD_API_KEY:-}"
+      SABNZBD_CATEGORY: ""
+      SABNZBD_VERIFY_SSL: "true"
+      QBITTORRENT_ENABLED: "false"
+      QBITTORRENT_URL: "http://qbittorrent:8080"
+      QBITTORRENT_USERNAME: "${QBITTORRENT_USERNAME:-}"
+      QBITTORRENT_PASSWORD: "${QBITTORRENT_PASSWORD:-}"
+      QBITTORRENT_CATEGORY: ""
+      QBITTORRENT_VERIFY_SSL: "true"
+
+volumes:
+  bridge_config:

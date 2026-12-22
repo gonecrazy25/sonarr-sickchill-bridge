@@ -1,0 +1,10 @@
+.env*
+*.env
+config/
+*.log
+*.zip
+*.pyc
+__pycache__/
+.venv/
+compose.override.*
+pending_jobs*
